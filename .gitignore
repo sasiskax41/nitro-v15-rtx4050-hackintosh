@@ -5,3 +5,6 @@ EFI/OC/config*.plist
 *.plist.*
 opencore-*.txt
 .DS_Store
+
+# Здесь нет личных данных
+!screen-switcher/mac/Info.plist
