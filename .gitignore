@@ -1,5 +1,7 @@
-# В этих файлах могут быть серийные номера
-EFI/
-*.plist
+# Рабочие копии конфигов: в них могут быть настоящие серийные номера
+EFI/OC/config*.plist
+!EFI/OC/config.plist
+!EFI/OC/config-rtx.plist
 *.plist.*
+opencore-*.txt
 .DS_Store
