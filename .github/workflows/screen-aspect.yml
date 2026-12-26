@@ -7,7 +7,10 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-26
+    strategy:
+      fail-fast: false
+      matrix: { os: [macos-15, macos-15-intel, macos-14] }
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - name: PrimeBridge 0.7.1 without and with the patch
@@ -37,4 +40,4 @@ jobs:
           cd out && ditto -c -k --keepParent PrimeBridge.kext PrimeBridge.kext.zip && ditto -c -k --keepParent ScreenAspect.app ScreenAspect.app.zip
           shasum -a 256 *.zip PrimeBridge.kext/Contents/MacOS/PrimeBridge
       - uses: actions/upload-artifact@v4
-        with: { name: screen-aspect, path: "out/*.zip\nout/window.png" }
+        with: { name: 'screen-aspect-${{ matrix.os }}', path: "out/*.zip\nout/window.png" }
