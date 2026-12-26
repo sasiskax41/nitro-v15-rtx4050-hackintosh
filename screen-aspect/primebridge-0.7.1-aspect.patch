@@ -1,0 +1,324 @@
+diff --git a/PrimeBridge-source/src/PanelScaler.hpp b/PrimeBridge-source/src/PanelScaler.hpp
+new file mode 100644
+index 0000000..bd68dde
+--- /dev/null
++++ b/PrimeBridge-source/src/PanelScaler.hpp
+@@ -0,0 +1,105 @@
++#pragma once
++#include <stdint.h>
++
++// Places a srcW x srcH frame on a dstW x dstH panel, black bars around it.
++// Integer bilinear only, no allocation: plain code, so it can be tested outside the kernel.
++struct PanelScaler {
++    enum : uint32_t { kOff = 0, kFit = 1, kStretch = 2, kFill = 3, kPixels = 4 };   // from 256 up: aspect(w, h)
++
++    static constexpr uint32_t aspect(uint32_t w, uint32_t h) { return (w << 8) | h; }
++    static bool valid(uint32_t mode) {
++        const uint32_t w = mode >> 8, h = mode & 255;
++        return mode <= kPixels || (w >= 1 && w <= 99 && h >= 1 && h <= 99 && w <= h * 4 && h <= w * 4);
++    }
++
++    uint32_t dstW {0}, dstH {0};
++    uint32_t cropX {0}, cropY {0}, cropW {0}, cropH {0};   // the part of the source that is shown
++    uint32_t outX {0}, outY {0}, outW {0}, outH {0};       // where it goes on the panel
++
++    // The largest w:h box inside maxW x maxH.
++    static void box(uint32_t w, uint32_t h, uint32_t maxW, uint32_t maxH, uint32_t *bw, uint32_t *bh) {
++        if ((uint64_t)maxW * h <= (uint64_t)maxH * w) {
++            *bw = maxW;
++            *bh = (uint32_t)(((uint64_t)maxW * h + w / 2) / w);
++        } else {
++            *bh = maxH;
++            *bw = (uint32_t)(((uint64_t)maxH * w + h / 2) / h);
++        }
++        if (*bw > maxW) *bw = maxW;
++        if (*bh > maxH) *bh = maxH;
++        if (!*bw) *bw = 1;
++        if (!*bh) *bh = 1;
++    }
++
++    void setup(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh, uint32_t mode) {
++        dstW = dw; dstH = dh;
++        cropW = sw; cropH = sh;
++        outW = dw; outH = dh;
++        if (mode == kFill) {
++            box(dw, dh, sw, sh, &cropW, &cropH);
++        } else if (mode == kPixels) {
++            outW = cropW = sw < dw ? sw : dw;
++            outH = cropH = sh < dh ? sh : dh;
++        } else if (mode >= 256) {
++            box(mode >> 8, mode & 255, dw, dh, &outW, &outH);
++        } else if (mode != kStretch) {
++            box(sw, sh, dw, dh, &outW, &outH);
++        }
++        cropX = (sw - cropW) / 2;
++        cropY = (sh - cropH) / 2;
++        outX = (dw - outW) / 2;
++        outY = (dh - outH) / 2;
++    }
++
++    // True when the frame already is what the panel shows, pixel for pixel.
++    bool identity(uint32_t sw, uint32_t sh) const {
++        return sw == dstW && sh == dstH && outW == dstW && outH == dstH && cropW == sw && cropH == sh;
++    }
++
++    // Source position of output pixel i, pixel centers aligned, 24.8 fixed point, inside [0, (src - 1) * 256].
++    static uint32_t position(uint32_t i, uint32_t src, uint32_t out) {
++        const int64_t p = (((int64_t)(2 * (uint64_t)i + 1) * src - out) * 128) / out;
++        const int64_t last = (int64_t)(src - 1) * 256;
++        return (uint32_t)(p < 0 ? 0 : p > last ? last : p);
++    }
++
++    void fillColumns(uint32_t *xpos) const {
++        for (uint32_t x = 0; x < outW; x++) xpos[x] = position(x, cropW, outW);
++    }
++
++    // The two source rows behind panel row y. False: y is in a black bar.
++    bool sourceRows(uint32_t y, uint32_t *y0, uint32_t *y1, uint32_t *frac) const {
++        if (y < outY || y >= outY + outH) return false;
++        const uint32_t p = position(y - outY, cropH, outH), r = p >> 8;
++        *y0 = cropY + r;
++        *y1 = cropY + (r + 1 < cropH ? r + 1 : r);
++        *frac = p & 255;
++        return true;
++    }
++
++    static uint32_t mix(uint32_t a, uint32_t b, uint32_t f) {
++        const uint32_t g = 256 - f;
++        const uint32_t rb = (((a & 0x00FF00FFu) * g + (b & 0x00FF00FFu) * f + 0x00800080u) >> 8) & 0x00FF00FFu;
++        const uint32_t ag = (((a >> 8) & 0x00FF00FFu) * g + ((b >> 8) & 0x00FF00FFu) * f + 0x00800080u) & 0xFF00FF00u;
++        return rb | ag;
++    }
++
++    // Writes one whole panel row (dstW pixels) from whole source rows. r0 == nullptr gives a black row.
++    void row(uint32_t *out, const uint32_t *r0, const uint32_t *r1, uint32_t frac, const uint32_t *xpos) const {
++        uint32_t x = 0;
++        if (!r0) {
++            for (; x < dstW; x++) out[x] = 0;
++            return;
++        }
++        r0 += cropX;
++        r1 += cropX;
++        for (; x < outX; x++) out[x] = 0;
++        for (uint32_t i = 0; i < outW; i++, x++) {
++            const uint32_t a = xpos[i] >> 8, f = xpos[i] & 255;
++            const uint32_t b = a + 1 < cropW ? a + 1 : a;
++            const uint32_t top = mix(r0[a], r0[b], f);
++            out[x] = frac ? mix(top, mix(r1[a], r1[b], f), frac) : top;
++        }
++        for (; x < dstW; x++) out[x] = 0;
++    }
++};
+diff --git a/PrimeBridge-source/src/PrimeBridge.cpp b/PrimeBridge-source/src/PrimeBridge.cpp
+index 08bbc6c..4fe66d9 100644
+--- a/PrimeBridge-source/src/PrimeBridge.cpp
++++ b/PrimeBridge-source/src/PrimeBridge.cpp
+@@ -182,6 +182,10 @@ bool PrimeBridge::setup(IOService *provider) {
+ 
+     PE_parse_boot_argn("primetest",   &testMode_,       sizeof(testMode_));
+     PE_parse_boot_argn("primemirror", &mirrorExternal_, sizeof(mirrorExternal_));
++    uint32_t scale = PanelScaler::kFit;
++    PE_parse_boot_argn("primescale",  &scale,           sizeof(scale));
++    scaleWanted_ = scaleMode_ = PanelScaler::valid(scale) ? scale : (uint32_t)PanelScaler::kFit;
++    setProperty("PanelScaleMode", scaleMode_, 32);
+     PE_parse_boot_argn("primedirect", &directVram_,     sizeof(directVram_));
+     PE_parse_boot_argn("primefmt",    &pixelFmt_,       sizeof(pixelFmt_));
+     if (pixelFmt_ > 4) pixelFmt_ = 4;
+@@ -350,11 +354,86 @@ bool PrimeBridge::attachNvidiaScanout() {
+         setProperty("PrimeMode", "direct-vram-fallback");
+     }
+ 
++    setupScaler();
+     redirected_ = true;
+     firstFrame_ = true;
+     return true;
+ }
+ 
++void PrimeBridge::freeScaler() {
++    if (scaleBuf_) IOFreeAligned(scaleBuf_, scaleBufSize_);
++    scaleBuf_ = nullptr;
++    scaleBufSize_ = 0;
++}
++
++// scaleBuf_: one panel row, then the source column of each output pixel, then one "changed" byte per source row.
++void PrimeBridge::setupScaler() {
++    freeScaler();
++    const uint32_t pw = fb_.width(), ph = fb_.height();
++    if (scaleMode_ != PanelScaler::kOff && staging_ && shadow_) {
++        scaler_.setup(nvWidth_, nvHeight_, pw, ph, scaleMode_);
++        if (!scaler_.identity(nvWidth_, nvHeight_)) {
++            scaleBufSize_ = (size_t)pw * 8 + nvHeight_;
++            scaleBuf_ = static_cast<uint8_t *>(IOMallocAligned(scaleBufSize_, 64));
++            if (!scaleBuf_) scaleBufSize_ = 0;
++        }
++        if (scaleBuf_) {
++            scaler_.fillColumns(reinterpret_cast<uint32_t *>(scaleBuf_) + pw);
++            logf("scaling mode 0x%x: %ux%u of %ux%u to %ux%u at +%u+%u on the %ux%u panel", scaleMode_, scaler_.cropW,
++                 scaler_.cropH, nvWidth_, nvHeight_, scaler_.outW, scaler_.outH, scaler_.outX, scaler_.outY, pw, ph);
++        }
++    }
++    if (!scaleBuf_ && (nvWidth_ < pw || nvHeight_ < ph)) {
++        volatile uint32_t *px = reinterpret_cast<volatile uint32_t *>(fb_.base());
++        for (size_t i = 0; px && i < (size_t)fb_.stride() / 4 * ph; i++) px[i] = 0;
++    }
++    setProperty("PanelScaling", scaleBuf_ != nullptr);
++    setProperty("PanelScaleMode", scaleMode_, 32);
++}
++
++// ScreenAspect.app sets PanelScaleMode here. Only the number is stored: the timer applies it on its own thread.
++IOReturn PrimeBridge::setProperties(OSObject *properties) {
++    const OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
++    const OSNumber *num = dict ? OSDynamicCast(OSNumber, dict->getObject("PanelScaleMode")) : nullptr;
++    if (!num || dict->getCount() != 1) return kIOReturnUnsupported;
++    const uint64_t mode = num->unsigned64BitValue();
++    if (mode > 0xFFFFu || !PanelScaler::valid((uint32_t)mode)) return kIOReturnBadArgument;
++    scaleWanted_ = (uint32_t)mode;
++    return kIOReturnSuccess;
++}
++
++bool PrimeBridge::copyScaled(const uint8_t *srcBuf, uint8_t *mirrorDst) {
++    const uint32_t pw = fb_.width(), ph = fb_.height();
++    uint32_t *line = reinterpret_cast<uint32_t *>(scaleBuf_), *xpos = line + pw;
++    uint8_t *changed = scaleBuf_ + (size_t)pw * 8;
++    const size_t bytes = (size_t)nvWidth_ * 4;
++    bool any = false;
++
++    for (uint32_t y = 0; y < nvHeight_; y++) {
++        const uint8_t *src = srcBuf + (uint64_t)y * nvPitch_;
++        uint8_t *shd = shadow_ + (uint64_t)y * nvPitch_;
++        changed[y] = firstFrame_ || memcmp(src, shd, bytes) != 0;
++        if (!changed[y]) continue;
++        any = true;
++        memcpy(shd, src, bytes);
++        if (mirrorDst) memcpy(mirrorDst + (uint64_t)y * nvPitch_, shd, bytes);
++    }
++    if (!any) return false;
++
++    for (uint32_t y = 0; y < ph; y++) {
++        uint32_t y0 = 0, y1 = 0, frac = 0;
++        const bool image = scaler_.sourceRows(y, &y0, &y1, &frac);
++        if (!firstFrame_ && (!image || !(changed[y0] || (frac && changed[y1])))) continue;
++        scaler_.row(line, image ? reinterpret_cast<const uint32_t *>(shadow_ + (uint64_t)y0 * nvPitch_) : nullptr,
++                    reinterpret_cast<const uint32_t *>(shadow_ + (uint64_t)y1 * nvPitch_), frac, xpos);
++        const uint64_t b = mach_absolute_time();
++        fb_.blitRow(y, line, pw, pixelFmt_);
++        statBlit_ += mach_absolute_time() - b;
++        statRows_++;
++    }
++    return true;
++}
++
+ void PrimeBridge::probeIgpu() {
+     const bool haveRef = shadow_ && pixelFmt_ == 1 && nvPitch_ == fb_.stride() && nvHeight_ >= fb_.height();
+     uint32_t carve = 1;
+@@ -523,7 +602,7 @@ void PrimeBridge::tickNullMoth(IOTimerEventSource *t) {
+         if (realDisplay && !mirrorExternal_) {
+             mirrorExternal_ = 1;
+             logf("a display is plugged into the NVIDIA GPU (nvfbforce forced nothing): it keeps working, "
+-                 "and the panel mirrors its top-left %ux%u", fb_.width(), fb_.height());
++                 "and the %ux%u panel shows a copy of it", fb_.width(), fb_.height());
+         }
+     }
+ 
+@@ -569,6 +648,27 @@ void PrimeBridge::tickNullMoth(IOTimerEventSource *t) {
+         }
+     }
+ 
++    const uint32_t wanted = scaleWanted_;
++    if (wanted != scaleMode_) {
++        scaleMode_ = wanted;
++        if (directKva_) {
++            PanelScaler s;
++            s.setup(nvWidth_, nvHeight_, fb_.width(), fb_.height(), wanted);
++            if (wanted != PanelScaler::kOff && !s.identity(nvWidth_, nvHeight_)) {
++                logf("scaling mode 0x%x needs the staging buffer: leaving direct mode", wanted);
++                redirect(nullptr, 0);
++                redirected_ = false;
++                directKva_ = false;
++                t->setTimeoutMS(20);
++                return;
++            }
++            setProperty("PanelScaleMode", scaleMode_, 32);
++        } else {
++            setupScaler();
++            firstFrame_ = true;
++        }
++    }
++
+     const uint8_t *srcBuf = staging_ ? staging_ : origNvKva_;
+     if (!srcBuf) {
+         t->setTimeoutMS(100);
+@@ -608,7 +708,8 @@ void PrimeBridge::tickNullMoth(IOTimerEventSource *t) {
+         uint8_t *mirrorDst = (staging_ && mirrorExternal_) ? origNvKva_ : nullptr;
+         const uint32_t rows = mirrorDst ? nvHeight_ : h;
+         const size_t cmpBytes = mirrorDst ? (size_t)nvWidth_ * 4 : rowBytes;
+-        for (uint32_t y = 0; (firstFrame_ || newFrame) && y < rows; y++) {
++        if (scaleBuf_ && (firstFrame_ || newFrame)) anyRowChanged = copyScaled(srcBuf, mirrorDst);
++        for (uint32_t y = 0; !scaleBuf_ && (firstFrame_ || newFrame) && y < rows; y++) {
+             const uint32_t *srcRow = reinterpret_cast<const uint32_t *>(srcBuf + (uint64_t)y * nvPitch_);
+             uint32_t       *shdRow = shadow_ ? reinterpret_cast<uint32_t *>(shadow_ + (uint64_t)y * nvPitch_) : nullptr;
+ 
+@@ -670,8 +771,11 @@ void PrimeBridge::tickNullMoth(IOTimerEventSource *t) {
+         statWork_ = statWorkMax_ = statBlit_ = statRows_ = 0;
+         logFlush();
+     }
+-    if (!probed_ && !anyRowChanged && framesCopied_) probeIgpu();
+-    if (fastWrites_ && !directKva_ && redirected_ && staging_ && pixelFmt_ == 1 && !mirrorExternal_ &&
++    if (!probed_ && !anyRowChanged && framesCopied_) {
++        probeIgpu();
++        if (scaleBuf_) firstFrame_ = true;
++    }
++    if (fastWrites_ && !directKva_ && !scaleBuf_ && !firstFrame_ && redirected_ && staging_ && pixelFmt_ == 1 && !mirrorExternal_ &&
+         nvAlloc_ && nvAlloc_ <= fb_.mapLength() &&
+         nvWidth_ == fb_.width() && nvHeight_ == fb_.height() && nvPitch_ == fb_.stride() &&
+         redirect(fb_.base(), directPhys_)) {
+@@ -731,6 +835,7 @@ void PrimeBridge::cleanup() {
+     if (shadow_) IOFreeAligned(shadow_, stagingSize_);
+     shadow_ = staging_ = nullptr;
+     stagingSize_ = 0;
++    freeScaler();
+ 
+     if (nvfb_) { nvfb_->release(); nvfb_ = nullptr; }
+     if (symScanoutInfo_) { symScanoutInfo_->release(); symScanoutInfo_ = nullptr; }
+diff --git a/PrimeBridge-source/src/PrimeBridge.hpp b/PrimeBridge-source/src/PrimeBridge.hpp
+index d182df8..85b76d8 100644
+--- a/PrimeBridge-source/src/PrimeBridge.hpp
++++ b/PrimeBridge-source/src/PrimeBridge.hpp
+@@ -6,6 +6,7 @@
+ #include <libkern/c++/OSSymbol.h>
+ #include <sys/param.h>
+ #include "BootFramebuffer.hpp"
++#include "PanelScaler.hpp"
+ 
+ struct NVRMVramRequest {
+     uint32_t version;
+@@ -31,6 +32,7 @@ public:
+     bool start(IOService *provider) override;
+     void stop(IOService *provider) override;
+     void detach(IOService *provider) override;
++    IOReturn setProperties(OSObject *properties) override;
+ 
+     bool registerFrameSource(PrimeFrameSource *src);
+     void unregisterFrameSource(PrimeFrameSource *src);
+@@ -42,6 +44,9 @@ private:
+     bool findNvidiaFramebuffer();
+     bool attachNvidiaScanout();
+     bool redirect(void *kva, uint64_t phys);
++    void setupScaler();
++    void freeScaler();
++    bool copyScaled(const uint8_t *srcBuf, uint8_t *mirrorDst);
+     const void *ourKva() const;
+     uint32_t tickUs() const;
+     void probeIgpu();
+@@ -75,6 +80,11 @@ private:
+     bool                firstFrame_      {true};
+     uint32_t            mirrorExternal_  {0};
+     uint32_t            directVram_      {0};
++    volatile uint32_t   scaleWanted_     {PanelScaler::kFit};
++    uint32_t            scaleMode_       {PanelScaler::kFit};
++    PanelScaler         scaler_;
++    uint8_t            *scaleBuf_        {nullptr};
++    size_t              scaleBufSize_    {0};
+     uint32_t            pixelFmt_        {1};
+ 
+     uint64_t            framesCopied_    {0};

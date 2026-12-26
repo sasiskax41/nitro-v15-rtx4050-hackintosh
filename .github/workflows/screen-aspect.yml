@@ -1,0 +1,40 @@
+name: screen-aspect
+on:
+  push:
+    branches: [screen-aspect]
+    paths: ['screen-aspect/**', '.github/workflows/screen-aspect.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: PrimeBridge 0.7.1 without and with the patch
+        run: |
+          git clone -q --branch v0.7.1 https://github.com/myvoow/PrimeBridge.git "$RUNNER_TEMP/pb"
+          cd "$RUNNER_TEMP/pb"
+          git rev-parse HEAD
+          sh PrimeBridge-source/build.sh
+          nm -u PrimeBridge-source/build/PrimeBridge.kext/Contents/MacOS/PrimeBridge | sort > "$RUNNER_TEMP/stock.txt"
+          git apply "$GITHUB_WORKSPACE/screen-aspect/primebridge-0.7.1-aspect.patch"
+          sh PrimeBridge-source/build.sh
+          nm -u PrimeBridge-source/build/PrimeBridge.kext/Contents/MacOS/PrimeBridge | sort > "$RUNNER_TEMP/patched.txt"
+          echo "symbols only in one build:"; diff "$RUNNER_TEMP/stock.txt" "$RUNNER_TEMP/patched.txt" || true
+          codesign -v PrimeBridge-source/build/PrimeBridge.kext
+          mkdir -p "$GITHUB_WORKSPACE/out"; cp -R PrimeBridge-source/build/PrimeBridge.kext "$GITHUB_WORKSPACE/out/"
+      - name: Undefined symbols against the system kernel
+        run: kmutil libraries -p out/PrimeBridge.kext --arch x86_64 --undef-symbols || kmutil libraries -p out/PrimeBridge.kext || true
+      - name: ScreenAspect.app
+        run: |
+          A=out/ScreenAspect.app/Contents; mkdir -p $A/MacOS; cp screen-aspect/app/Info.plist $A/
+          clang -fobjc-arc -Os -Wall -Werror=objc-method-access -arch x86_64 -mmacosx-version-min=13.0 screen-aspect/app/main.m -o $A/MacOS/ScreenAspect -framework AppKit -framework IOKit
+          codesign --force -s - out/ScreenAspect.app && codesign -v out/ScreenAspect.app
+          $A/MacOS/ScreenAspect --apply; echo "apply without a saved mode: $?"
+          $A/MacOS/ScreenAspect & P=$!; sleep 6; kill -0 $P && echo "window app stays up"; screencapture -x out/window.png || true; kill $P
+      - name: Pack
+        run: |
+          cd out && ditto -c -k --keepParent PrimeBridge.kext PrimeBridge.kext.zip && ditto -c -k --keepParent ScreenAspect.app ScreenAspect.app.zip
+          shasum -a 256 *.zip PrimeBridge.kext/Contents/MacOS/PrimeBridge
+      - uses: actions/upload-artifact@v4
+        with: { name: screen-aspect, path: "out/*.zip\nout/window.png" }
